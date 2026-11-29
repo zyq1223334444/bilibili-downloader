@@ -4369,7 +4369,8 @@ def _mux_flags(container: str) -> list:
     return []
 
 
-def mux_soft_subtitles(video: Path, out: Path, subs: Sequence[Path], container: str) -> None:
+def mux_soft_subtitles(video: Path, out: Path, subs: Sequence[Path], container: str,
+                        *, cancel: threading.Event | None = None) -> None:
     """把若干 srt 作为软字幕封进目标文件（mp4/mov 转 mov_text，mkv 保持 srt）。"""
     args = ["-i", str(video)]
     for sub in subs:
@@ -4381,7 +4382,7 @@ def mux_soft_subtitles(video: Path, out: Path, subs: Sequence[Path], container: 
     args += _mux_flags(container)
     tmp = out.with_name(out.stem + ".subtmp" + out.suffix)
     try:
-        run_ffmpeg([*args, str(tmp)], "封装软字幕失败")
+        run_ffmpeg([*args, str(tmp)], "封装软字幕失败", cancel=cancel)
         if not tmp.exists() or tmp.stat().st_size == 0:
             raise DownloadError("封装软字幕失败：输出为空")
         tmp.replace(out)
@@ -4462,7 +4463,7 @@ def merge_videos(files: Sequence[Path], out: Path, *, container: str, video_code
                             cwd=burn_dir, cancel=cancel)
 
         if soft_subs and container_supports_soft_subs(container) and not burn_subs:
-            mux_soft_subtitles(out, out, soft_subs, container)
+            mux_soft_subtitles(out, out, soft_subs, container, cancel=cancel)
         if not out.exists() or out.stat().st_size == 0:
             raise DownloadError("合并失败：输出为空")
         return out
@@ -4520,7 +4521,7 @@ def transcode_video(src: Path, out: Path, *, container: str, video_codec: str,
                             cwd=burn_dir, cancel=cancel)
 
         if soft_subs and container_supports_soft_subs(container) and not burn_subs:
-            mux_soft_subtitles(out, out, soft_subs, container)
+            mux_soft_subtitles(out, out, soft_subs, container, cancel=cancel)
         if not out.exists() or out.stat().st_size == 0:
             raise DownloadError("转码失败：输出为空")
         return out
