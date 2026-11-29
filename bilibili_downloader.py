@@ -1791,16 +1791,45 @@ def install_ffmpeg(target: Path | None = None, source: str | None = None) -> str
     return f"已安装到 {bin_dir}" + (f"（{version}）" if version else "")
 
 
-def run_ffmpeg(args: list, err_msg: str, *, cwd: Path | None = None) -> None:
+def run_ffmpeg(args: list, err_msg: str, *, cwd: Path | None = None,
+               cancel: threading.Event | None = None) -> None:
     cmd = [find_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args]
-    proc = subprocess.run(
-        cmd, stdin=subprocess.DEVNULL, capture_output=True,
+    if cancel is None:
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+            cwd=str(cwd) if cwd else None,
+            **child_proc_kwargs(),
+        )
+        if proc.returncode != 0:
+            raise DownloadError(f"{err_msg}：{(proc.stderr or '').strip()[:800]}")
+        return
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
-        cwd=str(cwd) if cwd else None,
-        **child_proc_kwargs(),
+        cwd=str(cwd) if cwd else None, **child_proc_kwargs(),
     )
+    cancelled = False
+    output = ""
+    while True:
+        if cancel.is_set() and proc.poll() is None:
+            cancelled = True
+            force_kill_process(proc)
+        try:
+            output, _ = proc.communicate(timeout=0.4)
+            break
+        except subprocess.TimeoutExpired:
+            if cancelled:
+                force_kill_process(proc)
+                try:
+                    output, _ = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    output = ""
+                break
+    if cancelled:
+        raise Aborted("用户取消")
     if proc.returncode != 0:
-        raise DownloadError(f"{err_msg}：{(proc.stderr or '').strip()[:800]}")
+        raise DownloadError(f"{err_msg}：{(output or '').strip()[:800]}")
 
 
 def _ffmpeg_to_file(args: list, dest: Path, err_msg: str, *,
@@ -4246,7 +4275,8 @@ def extract_subtitle_tracks(src: Path, work: Path, limit: int | None = None) -> 
 
 def run_ffmpeg_progress(args: list, total_seconds: float,
                         on_percent: Callable[[float], None],
-                        err_msg: str, *, cwd: Path | None = None) -> None:
+                        err_msg: str, *, cwd: Path | None = None,
+                        cancel: threading.Event | None = None) -> None:
     """跑 ffmpeg 并把进度百分比（0~100）回调出去；失败抛 DownloadError。"""
     cmd = [find_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
            "-progress", "pipe:1", *args]
@@ -4256,8 +4286,13 @@ def run_ffmpeg_progress(args: list, total_seconds: float,
         text=True, encoding="utf-8", errors="replace",
         cwd=str(cwd) if cwd else None, **child_proc_kwargs(),
     )
+    cancelled = False
     try:
         for line in proc.stdout or []:
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                force_kill_process(proc)
+                break
             line = line.strip()
             if line.startswith("out_time_ms="):
                 try:
@@ -4280,6 +4315,8 @@ def run_ffmpeg_progress(args: list, total_seconds: float,
                 proc.kill()
         except Exception:
             pass
+    if cancelled:
+        raise Aborted("用户取消")
     if proc.returncode != 0:
         raise DownloadError(f"{err_msg}：{(chr(10).join(errors) or '').strip()[:800]}")
 
@@ -4361,6 +4398,7 @@ def merge_videos(files: Sequence[Path], out: Path, *, container: str, video_code
                  vbitrate: int | None = None, fps: float | None = None,
                  soft_subs: Sequence[Path] = (), burn_subs: Sequence[Path] = (),
                  total_seconds: float = 0.0, on_percent: Callable[[float], None] = lambda _p: None,
+                 cancel: threading.Event | None = None,
                  log: Callable[[str], None] = emit) -> Path:
     """把多个视频按给定顺序拼成一个（默认不重编码；选编码就整条重编码）。
 
@@ -4384,7 +4422,7 @@ def merge_videos(files: Sequence[Path], out: Path, *, container: str, video_code
             log(f"[合并] 读取第 {index}/{len(files)} 段：{item.name}")
             run_ffmpeg(["-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
                         "-i", str(item), "-c", "copy", "-f", "mpegts", str(part)],
-                       f"第 {index} 段转换失败")
+                       f"第 {index} 段转换失败", cancel=cancel)
             if part.exists() and part.stat().st_size > 0:
                 parts.append(part)
         if not parts:
@@ -4393,7 +4431,8 @@ def merge_videos(files: Sequence[Path], out: Path, *, container: str, video_code
         list_file.write_text("\n".join(f"file '{part.as_posix()}'" for part in parts) + "\n",
                              encoding="utf-8")
         run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_file),
-                    "-c", "copy", "-f", "mpegts", str(combined)], "拼接分段失败")
+                    "-c", "copy", "-f", "mpegts", str(combined)], "拼接分段失败",
+                   cancel=cancel)
         if not combined.exists() or combined.stat().st_size == 0:
             raise DownloadError("拼接分段失败：输出为空")
 
@@ -4420,7 +4459,7 @@ def merge_videos(files: Sequence[Path], out: Path, *, container: str, video_code
         args += [str(out)]
         log("[合并] 正在写出最终文件…")
         run_ffmpeg_progress(args, total_seconds, on_percent, "写出最终文件失败",
-                            cwd=burn_dir)
+                            cwd=burn_dir, cancel=cancel)
 
         if soft_subs and container_supports_soft_subs(container) and not burn_subs:
             mux_soft_subtitles(out, out, soft_subs, container)
@@ -4438,6 +4477,7 @@ def transcode_video(src: Path, out: Path, *, container: str, video_codec: str,
                     soft_subs: Sequence[Path] = (), burn_subs: Sequence[Path] = (),
                     total_seconds: float = 0.0,
                     on_percent: Callable[[float], None] = lambda _p: None,
+                    cancel: threading.Event | None = None,
                     log: Callable[[str], None] = emit) -> Path:
     """压缩 / 转码单个视频。copy 视频流时不允许改分辨率或烧字幕（会自动改成重编码）。"""
     if not src.is_file():
@@ -4476,7 +4516,8 @@ def transcode_video(src: Path, out: Path, *, container: str, video_codec: str,
         args += _mux_flags(container)
         args += [str(out)]
         log("[压缩] 正在编码…（长视频慢慢等，进度条会动）")
-        run_ffmpeg_progress(args, total_seconds, on_percent, "转码失败", cwd=burn_dir)
+        run_ffmpeg_progress(args, total_seconds, on_percent, "转码失败",
+                            cwd=burn_dir, cancel=cancel)
 
         if soft_subs and container_supports_soft_subs(container) and not burn_subs:
             mux_soft_subtitles(out, out, soft_subs, container)
@@ -4490,7 +4531,8 @@ def transcode_video(src: Path, out: Path, *, container: str, video_codec: str,
 # ---- 系统托盘（仅 Windows；零依赖，用 ctypes 直接调 Shell_NotifyIcon）----
 
 class _TrayIcon:
-    """最小化到托盘：图标 + 右键菜单（显示主界面 / 录制直播 / 合并弹幕 / 退出）。
+    """最小化到托盘：图标 + 右键菜单（显示主界面 / 录制直播 / 合并视频 /
+    压缩·转码 / 合并弹幕 / 退出）。
 
     Tk 没有托盘 API，pystray 又要多带 Pillow，安装包会胖一圈；这里用 ctypes 起一个隐藏窗口
     接 Shell_NotifyIcon 的消息，回调统一丢回 Tk 主线程的队列里处理。
@@ -4571,6 +4613,8 @@ class _TrayIcon:
         menu = user32.CreatePopupMenu()
         user32.AppendMenuW(menu, 0x0000, 1, "显示主界面")
         user32.AppendMenuW(menu, 0x0000, 2, "录制直播")
+        user32.AppendMenuW(menu, 0x0000, 6, "合并视频")
+        user32.AppendMenuW(menu, 0x0000, 5, "压缩 / 转码")
         user32.AppendMenuW(menu, 0x0000, 4, "合并弹幕")
         user32.AppendMenuW(menu, 0x0800, 0, None)
         user32.AppendMenuW(menu, 0x0000, 3, "退出")
@@ -4587,6 +4631,10 @@ class _TrayIcon:
             self.post("live")
         elif command == 4:
             self.post("merge")
+        elif command == 5:
+            self.post("transcode")
+        elif command == 6:
+            self.post("concat")
         elif command == 3:
             self.post("quit")
 
@@ -7375,6 +7423,17 @@ def run_gui(start_live: bool = False) -> int:
             win.after(300, lambda: read_room())
         win.focus_force()
 
+    gui_jobs: list[str] = []
+
+    def job_started(name: str) -> None:
+        gui_jobs.append(name)
+
+    def job_finished(name: str) -> None:
+        try:
+            gui_jobs.remove(name)
+        except ValueError:
+            pass
+
     def open_merge_dialog() -> None:
         dlg = tk.Toplevel(root)
         dlg.title("合并弹幕 / 字幕")
@@ -7462,8 +7521,19 @@ def run_gui(start_live: bool = False) -> int:
                                    font=(GUI_FONT_FAMILY, 10, "bold"),
                                    command=lambda: run_merge())
         merge_btn.pack(side="right")
+        busy = {"value": False}
+
+        def close_dialog() -> None:
+            if busy["value"]:
+                messagebox.showinfo("正在合并",
+                                    "字幕还在合并，现在关窗口会看不到进度（ffmpeg 还在后台跑）。\n"
+                                    "请等它完成再关。", parent=dlg)
+                return
+            dlg.destroy()
+
         _RoundedButton(buttons, "关闭", kind="ghost", width=70, height=34,
-                       command=lambda: dlg.destroy()).pack(side="right", padx=(0, px(8)))
+                       command=close_dialog).pack(side="right", padx=(0, px(8)))
+        dlg.protocol("WM_DELETE_WINDOW", close_dialog)
 
         def run_merge() -> None:
             video = Path(video_var.get().strip()).expanduser() if video_var.get().strip() else None
@@ -7473,18 +7543,24 @@ def run_gui(start_live: bool = False) -> int:
                 return
             out = Path(out_var_merge.get().strip()).expanduser() if out_var_merge.get().strip() else None
             merge_btn.set_enabled(False)
+            busy["value"] = True
+            job_started("合并字幕")
             hint_var.set("正在处理…（软字幕是秒级，硬字幕要重新编码整段视频）")
 
             def worker() -> None:
                 try:
                     result = merge_subtitle(video, subtitle, mode_var.get(), out)
                     def done() -> None:
+                        busy["value"] = False
+                        job_finished("合并字幕")
                         merge_btn.set_enabled(True)
                         hint_var.set(f"完成：{result}")
                         messagebox.showinfo("合并完成", f"已保存到：\n{result}", parent=dlg)
                     ui_jobs.put(done)
                 except Exception as exc:
                     def failed() -> None:
+                        busy["value"] = False
+                        job_finished("合并字幕")
                         merge_btn.set_enabled(True)
                         hint_var.set("失败")
                         messagebox.showerror("合并失败", short_error(exc, 300), parent=dlg)
@@ -7734,8 +7810,34 @@ def run_gui(start_live: bool = False) -> int:
                                    font=(GUI_FONT_FAMILY, 10, "bold"),
                                    command=lambda: start_merge())
         start_btn.pack(side="right")
+        run_state = {"running": False, "closing": False}
+        cancel_event = threading.Event()
+
+        def cancel_run() -> None:
+            if run_state["running"]:
+                cancel_event.set()
+                status.set("正在取消…")
+                cancel_btn.set_enabled(False)
+                write_log("已请求取消，正在停 ffmpeg…")
+
+        def close_dialog() -> None:
+            if run_state["running"]:
+                if not messagebox.askyesno(
+                        "正在合并",
+                        "合并还在进行。现在关窗口会中止合并并删除没写完的文件。\n确定取消并关闭？",
+                        parent=dlg):
+                    return
+                run_state["closing"] = True
+                cancel_run()
+                return
+            dlg.destroy()
+
+        cancel_btn = _RoundedButton(footer, "取消", kind="ghost", width=70, height=34,
+                                    enabled=False, command=cancel_run)
+        cancel_btn.pack(side="right", padx=(0, px(8)))
         _RoundedButton(footer, "关闭", kind="ghost", width=70, height=34,
-                       command=lambda: dlg.destroy()).pack(side="right", padx=(0, px(8)))
+                       command=close_dialog).pack(side="right", padx=(0, px(8)))
+        dlg.protocol("WM_DELETE_WINDOW", close_dialog)
 
         def start_merge() -> None:
             if not items:
@@ -7765,8 +7867,29 @@ def run_gui(start_live: bool = False) -> int:
             sub_mode, subs = plan_subtitles([items[0]], container, work, out, dlg)
             total = sum((probe_video_info(item)["duration"] or 0.0) for item in items)
             start_btn.set_enabled(False)
+            cancel_btn.set_enabled(True)
+            run_state["running"] = True
+            run_state["closing"] = False
+            cancel_event.clear()
+            job_started("合并视频")
             status.set("正在合并…")
             progress.configure(value=0)
+
+            def finish_ui() -> None:
+                run_state["running"] = False
+                job_finished("合并视频")
+                if run_state["closing"]:
+                    try:
+                        dlg.destroy()
+                    except Exception:
+                        pass
+                    return True
+                try:
+                    start_btn.set_enabled(True)
+                    cancel_btn.set_enabled(False)
+                except Exception:
+                    pass
+                return False
 
             def worker() -> None:
                 try:
@@ -7778,17 +7901,32 @@ def run_gui(start_live: bool = False) -> int:
                         total_seconds=total,
                         on_percent=lambda value: ui_jobs.put(
                             lambda percent=value: progress.configure(value=percent)),
-                        log=lambda text: ui_jobs.put(lambda value=text: write_log(value)))
+                        log=lambda text: ui_jobs.put(lambda value=text: write_log(value)),
+                        cancel=cancel_event)
                     def done() -> None:
-                        start_btn.set_enabled(True)
+                        if finish_ui():
+                            return
                         progress.configure(value=100)
                         status.set(f"完成：{out.name}")
                         write_log(f"完成：{out}")
                         messagebox.showinfo("合并完成", f"已保存到：\n{out}", parent=dlg)
                     ui_jobs.put(done)
+                except Aborted:
+                    try:
+                        out.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    def cancelled() -> None:
+                        if finish_ui():
+                            return
+                        progress.configure(value=0)
+                        status.set("已取消")
+                        write_log("已取消，未完成的输出文件已删除")
+                    ui_jobs.put(cancelled)
                 except Exception as exc:
                     def failed() -> None:
-                        start_btn.set_enabled(True)
+                        if finish_ui():
+                            return
                         status.set("失败")
                         write_log(f"失败：{short_error(exc, 300)}")
                         messagebox.showerror("合并失败", short_error(exc, 300), parent=dlg)
@@ -7976,8 +8114,34 @@ def run_gui(start_live: bool = False) -> int:
                                    font=(GUI_FONT_FAMILY, 10, "bold"),
                                    command=lambda: start_transcode())
         start_btn.pack(side="right")
+        run_state = {"running": False, "closing": False}
+        cancel_event = threading.Event()
+
+        def cancel_run() -> None:
+            if run_state["running"]:
+                cancel_event.set()
+                status.set("正在取消…")
+                cancel_btn.set_enabled(False)
+                write_log("已请求取消，正在停 ffmpeg…")
+
+        def close_dialog() -> None:
+            if run_state["running"]:
+                if not messagebox.askyesno(
+                        "正在转码",
+                        "转码还在进行。现在关窗口会中止转码并删除没写完的文件。\n确定取消并关闭？",
+                        parent=dlg):
+                    return
+                run_state["closing"] = True
+                cancel_run()
+                return
+            dlg.destroy()
+
+        cancel_btn = _RoundedButton(footer, "取消", kind="ghost", width=70, height=34,
+                                    enabled=False, command=cancel_run)
+        cancel_btn.pack(side="right", padx=(0, px(8)))
         _RoundedButton(footer, "关闭", kind="ghost", width=70, height=34,
-                       command=lambda: dlg.destroy()).pack(side="right", padx=(0, px(8)))
+                       command=close_dialog).pack(side="right", padx=(0, px(8)))
+        dlg.protocol("WM_DELETE_WINDOW", close_dialog)
 
         def start_transcode() -> None:
             raw = src_var.get().strip()
@@ -8029,8 +8193,29 @@ def run_gui(start_live: bool = False) -> int:
             work = Path(tempfile.mkdtemp(prefix="bd_trans_"))
             sub_mode, subs = plan_subtitles([src], container, work, out, dlg)
             start_btn.set_enabled(False)
+            cancel_btn.set_enabled(True)
+            run_state["running"] = True
+            run_state["closing"] = False
+            cancel_event.clear()
+            job_started("压缩 / 转码")
             status.set("正在转换…")
             progress.configure(value=0)
+
+            def finish_ui() -> bool:
+                run_state["running"] = False
+                job_finished("压缩 / 转码")
+                if run_state["closing"]:
+                    try:
+                        dlg.destroy()
+                    except Exception:
+                        pass
+                    return True
+                try:
+                    start_btn.set_enabled(True)
+                    cancel_btn.set_enabled(False)
+                except Exception:
+                    pass
+                return False
 
             def worker() -> None:
                 try:
@@ -8044,17 +8229,32 @@ def run_gui(start_live: bool = False) -> int:
                         total_seconds=info["duration"],
                         on_percent=lambda value: ui_jobs.put(
                             lambda percent=value: progress.configure(value=percent)),
-                        log=lambda text: ui_jobs.put(lambda value=text: write_log(value)))
+                        log=lambda text: ui_jobs.put(lambda value=text: write_log(value)),
+                        cancel=cancel_event)
                     def done() -> None:
-                        start_btn.set_enabled(True)
+                        if finish_ui():
+                            return
                         progress.configure(value=100)
                         status.set(f"完成：{out.name}")
                         write_log(f"完成：{out}")
                         messagebox.showinfo("转换完成", f"已保存到：\n{out}", parent=dlg)
                     ui_jobs.put(done)
+                except Aborted:
+                    try:
+                        out.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    def cancelled() -> None:
+                        if finish_ui():
+                            return
+                        progress.configure(value=0)
+                        status.set("已取消")
+                        write_log("已取消，未完成的输出文件已删除")
+                    ui_jobs.put(cancelled)
                 except Exception as exc:
                     def failed() -> None:
-                        start_btn.set_enabled(True)
+                        if finish_ui():
+                            return
                         status.set("失败")
                         write_log(f"失败：{short_error(exc, 300)}")
                         messagebox.showerror("转换失败", short_error(exc, 300), parent=dlg)
@@ -8802,6 +9002,16 @@ def run_gui(start_live: bool = False) -> int:
 
     def maybe_minimize() -> None:
         try:
+            if gui_jobs and root.state() == "iconic":
+                root.deiconify()
+                root.state("normal")
+                root.lift()
+                messagebox.showinfo(
+                    "任务进行中",
+                    "还有任务在跑：" + "、".join(gui_jobs) +
+                    "。\n先回到对应窗口等它完成或点「取消」，"
+                    "最小化会把进度窗口一起藏起来。")
+                return
             if root.state() == "iconic" and tray and tray.available():
                 root.withdraw()
         except Exception:
@@ -8832,6 +9042,10 @@ def run_gui(start_live: bool = False) -> int:
                 elif action == "merge":
                     # 同理，只开合并弹幕窗口
                     open_merge_dialog()
+                elif action == "transcode":
+                    open_transcode_dialog()
+                elif action == "concat":
+                    open_concat_dialog()
                 elif action == "quit":
                     quit_app()
         except queue.Empty:
@@ -8844,6 +9058,13 @@ def run_gui(start_live: bool = False) -> int:
         root.after(100, drain)
 
     def on_close() -> None:
+        if gui_jobs:
+            messagebox.showinfo(
+                "任务进行中",
+                "还有任务在跑：" + "、".join(gui_jobs) +
+                "。\n先回到对应窗口等它完成或点「取消」，"
+                "现在把主界面收进托盘会看不到进度。")
+            return
         if state["running"]:
             if not messagebox.askyesno("正在下载", "下载还没结束，确定退出？\n"
                                                    "（已下载的部分会保留，下次可续传）"):
