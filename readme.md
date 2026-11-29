@@ -144,8 +144,10 @@ ffmpeg, where credentials live, what happens when you minimise.
 
 **Minimising**: on Windows the window goes to the system tray (double-click the pink B tray icon or right-click
 "Show window" to bring it back; notifications use the same icon). The right-click menu is
-"Show window / Record live / Merge danmaku / Quit", and the middle two open only their own window without
-raising the main one. macOS / Linux have no tray here, so the button falls back to a normal minimise and the
+"Show window / Record live / Merge videos / Compress·Transcode / Merge danmaku / Quit"; the middle four
+open only their own window without raising the main one. While a transcode or merge is running, the main
+window refuses to minimise to the tray so the progress window cannot disappear. macOS / Linux have no tray,
+so the button falls back to a normal minimise and the
 window never disappears.
 
 ## CLI
